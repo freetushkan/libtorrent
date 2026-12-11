@@ -1273,24 +1273,24 @@ status_t pread_disk_io::do_job(aux::job::hash& a, aux::pread_disk_job* j)
 		// is sitting in m_v2_hash_queue waiting to be hashed; doing it
 		// here too would duplicate the hash work and leak the second copy
 		// into pread_storage::m_precomputed_v2 (nobody else will consume
-		// it). Only worth waiting when there's actually a hasher thread
-		// that can drain the queue.
-		if (m_hash_threads.max_threads() > 0)
+		// it). It is also required for memory safety: hash_partial_piece
+		// would read the block's buffer below hasher_cursor, and the drain
+		// frees it if the block is flushed meanwhile. Without hasher
+		// threads, a drain is still guaranteed, inline after the insert
+		// (or after a fence's repost)
+		bool any_missing = false;
+		for (int i = 0; i < blocks_in_piece2; ++i)
 		{
-			bool any_missing = false;
-			for (int i = 0; i < blocks_in_piece2; ++i)
+			if (a.block_hashes[i].is_all_zeros())
 			{
-				if (a.block_hashes[i].is_all_zeros())
-				{
-					any_missing = true;
-					break;
-				}
+				any_missing = true;
+				break;
 			}
-			if (any_missing && m_cache.wait_for_v2_queue({j->storage->storage_index(), a.piece}, j))
-			{
-				m_hash_threads.interrupt();
-				return disk_status::job_deferred;
-			}
+		}
+		if (any_missing && m_cache.wait_for_v2_queue({j->storage->storage_index(), a.piece}, j))
+		{
+			m_hash_threads.interrupt();
+			return disk_status::job_deferred;
 		}
 	}
 
@@ -2173,11 +2173,11 @@ void pread_disk_io::thread_fun(aux::disk_io_thread_pool& pool
 			add_completed_jobs(std::move(completed));
 
 			l.lock();
-			bool const submit = !retry.empty();
+			bool submit_hash = false;
+			bool submit_generic = false;
 			while (!retry.empty())
 			{
 				auto j = static_cast<aux::pread_disk_job*>(retry.pop_front());
-				TORRENT_ASSERT(&pool_for_job(j) == &m_hash_threads);
 
 				DLOG("retry_job: %s (outstanding: %d)\n",
 					print_job(*j).c_str(),
@@ -2188,10 +2188,17 @@ void pread_disk_io::thread_fun(aux::disk_io_thread_pool& pool
 				// is_blocked() again would double-count it and deadlock any
 				// pending fence.
 				TORRENT_ASSERT(j->flags & aux::disk_job::in_progress);
-				m_hash_threads.push_back(j);
+				// if hashing_threads was lowered to 0, this may be the last
+				// hasher thread, and it may already have committed to exiting
+				auto& q = pool_for_job(j);
+				q.push_back(j);
+				(&q == &m_hash_threads ? submit_hash : submit_generic) = true;
 			}
 
-			if (submit) m_hash_threads.submit_jobs();
+			if (submit_hash)
+				m_hash_threads.submit_jobs();
+			if (submit_generic)
+				m_generic_threads.submit_jobs();
 			// In case there are no other disk jobs triggering a flush, we need
 			// to wake up a generic thread.
 			if (needs_flush)
